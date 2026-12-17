@@ -370,25 +370,28 @@ struct FolderRowView: View {
 
             Divider()
 
-            Button {
-                collector.add(CollectedFile(item))
-            } label: {
-                Label("Add to Collector", systemImage: "trash")
-            }
-            // macOS-critical locations can't be deleted.
-            .disabled(ProtectedPaths.isProtected(item.path))
-
+            // One item, never both: with a multi-selection the whole
+            // selection is offered. Protected entries are not filtered out
+            // here, so `Collector.appendOne` refuses them and says why,
+            // instead of the rest arriving silently short.
             if isSelected && selectionFiles.count > 1 {
                 Button {
-                    collector.add(selectionFiles.filter {
-                        ProtectedPaths.reason(for: $0.path) == nil
-                    })
+                    collector.add(selectionFiles)
                 } label: {
                     Label(
                         "Add \(selectionFiles.count) Selected to Collector",
                         systemImage: "trash"
                     )
                 }
+                .disabled(selectionFiles.allSatisfy { ProtectedPaths.isProtected($0.path) })
+            } else {
+                Button {
+                    collector.add(CollectedFile(item))
+                } label: {
+                    Label("Add to Collector", systemImage: "trash")
+                }
+                // macOS-critical locations can't be deleted.
+                .disabled(ProtectedPaths.isProtected(item.path))
             }
 
             Divider()

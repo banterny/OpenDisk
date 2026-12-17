@@ -166,13 +166,11 @@ struct DiskAnalysisView: View {
             }
             guard !hasInitiallyScanned else { return }
             hasInitiallyScanned = true
-            isVolumeRoot = (try? URL(fileURLWithPath: rootPath)
-                .resourceValues(forKeys: [.isVolumeKey]))?.isVolume ?? false
-            // Sandboxed (App Store) build: hold security-scoped access to the
-            // granted root for as long as this screen — and its scans — is up.
-            // A no-op in the non-sandboxed website build.
-            scanAccess.beginAccess(toPath: rootPath)
-            Task { await analyzer.scanDirectory(rootPath) }
+            // Sandboxed (App Store) build: `scan` takes security-scoped
+            // access to the granted root, held for as long as this screen —
+            // and its scans — is up. A no-op in the non-sandboxed website
+            // build.
+            Task { await scan(rootPath) }
         }
         // Volume capacity for the free-space wedge. Polled, not read once: free
         // space moves while the window just sits there (macOS reclaiming
@@ -183,10 +181,14 @@ struct DiskAnalysisView: View {
         // an idle window re-renders nothing. (Ported from upstream d628684
         // and 628c2e5.)
         .task(id: rootPath) {
+            await refreshIsVolumeRoot()
             while !Task.isCancelled {
                 await refreshVolumeCapacity()
                 try? await Task.sleep(for: .seconds(2))
             }
+        }
+        .task(id: analyzer.unavailability) {
+            await rescanWhenResponding()
         }
         .onChange(of: analyzer.isScanning) { _, isScanning in
             guard !isScanning else { return }
@@ -213,7 +215,7 @@ struct DiskAnalysisView: View {
         // fails, a relaunch is needed — the empty state says so).
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             if analyzer.needsFullDiskAccess {
-                Task { await analyzer.scanDirectory(rootPath) }
+                Task { await scan(rootPath) }
             }
         }
         .onChange(of: searchText) {
@@ -276,6 +278,22 @@ struct DiskAnalysisView: View {
                 .disabled(parentPath == nil)
                 .opacity(0)
                 .accessibilityHidden(true)
+            // ⌘-letter shortcuts go to macOS as key equivalents, which
+            // resolve them for the active keyboard layout; the key monitor
+            // leaves them alone (`includingSystemHandled`) except in the
+            // Quick Look panel, which these buttons don't reach. Disabled
+            // while searching, so ⌘A still selects the search text, and
+            // `performShortcut` ignores them while a sheet is up.
+            ForEach(KeyAction.allCases) { action in
+                if let combo = keyBindings.combo(for: action), let shortcut = combo.systemShortcut {
+                    Button(action.title) { performShortcut(action) }
+                        .keyboardShortcut(shortcut)
+                        .disabled(searchPresented)
+                        .opacity(0)
+                        .accessibilityHidden(true)
+                        .id(combo)
+                }
+            }
         }
     }
 
@@ -316,8 +334,9 @@ struct DiskAnalysisView: View {
                     scanStartDate: analyzer.scanStartDate,
                     scanDuration: analyzer.scanDuration
                 )
-            } else if analyzer.isScanning {
-                // Only visible for the moments before the skeleton lands.
+            } else if analyzer.isScanning || analyzer.isCheckingAvailability {
+                // Only visible for the moments before the skeleton lands, or
+                // while the location is asked whether it answers.
                 ProgressView("Preparing scan…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -477,10 +496,23 @@ struct DiskAnalysisView: View {
         guard !event.isARepeat || isRepeatable(event) else { return event }
         if event.window?.sheetParent != nil { return event }
         if event.window?.firstResponder is NSTextView { return event }
-        if event.window is QLPreviewPanel, !keyMatchesQuickLook(event) { return event }
-        guard let match = keyBindings.match(event) else { return event }
+        let inPreviewPanel = event.window is QLPreviewPanel
+        if inPreviewPanel, !keyMatchesQuickLook(event) { return event }
+        guard let match = keyBindings.match(event, includingSystemHandled: inPreviewPanel) else {
+            return event
+        }
         perform(match)
         return nil
+    }
+
+    private func performShortcut(_ action: KeyAction) {
+        // The key monitor leaves sheets their keys; so do these buttons,
+        // whether the event comes from a sheet or a window with one up.
+        if let window = NSApp.currentEvent?.window,
+           window.sheetParent != nil || window.attachedSheet != nil { return }
+        let isRepeat = NSApp.currentEvent?.type == .keyDown && NSApp.currentEvent?.isARepeat == true
+        guard !isRepeat || action == .moveDown || action == .moveUp else { return }
+        perform(KeyBindingStore.Match(action: action, extendsSelection: false))
     }
 
     private func isRepeatable(_ event: NSEvent) -> Bool {
@@ -846,7 +878,7 @@ struct DiskAnalysisView: View {
                 // so the freed space is reflected immediately.
                 history.reset()
                 currentPath = rootPath
-                Task { await analyzer.scanDirectory(rootPath) }
+                Task { await scan(rootPath) }
             }
         }
         // Dropping anywhere on the chart side collects the file; the collector
@@ -926,7 +958,7 @@ struct DiskAnalysisView: View {
     private func rescanFromTop() {
         history.reset()
         currentPath = rootPath
-        Task { await analyzer.scanDirectory(rootPath) }
+        Task { await scan(rootPath) }
     }
 
     /// Fraction of the device's used space scanned so far, or nil (an
@@ -938,10 +970,52 @@ struct DiskAnalysisView: View {
 
     private func refreshVolumeCapacity() async {
         let path = rootPath
-        let capacity = await Task.detached(priority: .utility) {
-            DeviceMonitor.volumeCapacity(ofPath: path)
-        }.value
+        guard let capacity = await VolumeProbe.shared.run(
+            "capacity:" + path, timeout: VolumeProbe.timeout,
+            { DeviceMonitor.volumeCapacity(ofPath: path) }
+        ) else { return }
         if capacity != volumeCapacity { volumeCapacity = capacity }
+    }
+
+    /// Every scan from this view starts here. The App Store build's
+    /// bookmark is resolved through `VolumeProbe`, because resolving one
+    /// for a volume that has stopped answering blocks; it used to run
+    /// synchronously on the main actor. (Ported from upstream 14f710e.)
+    private func scan(_ path: String) async {
+        await scanAccess.beginAccessWithoutBlocking(toPath: rootPath)
+        await analyzer.scanDirectory(path)
+    }
+
+    /// While the location is "not responding", re-asks it every 2 seconds
+    /// and rescans once it answers. Runs only in that state: the task is
+    /// keyed on `analyzer.unavailability`, so it is cancelled as soon as
+    /// that changes or the view goes away.
+    private func rescanWhenResponding() async {
+        guard analyzer.unavailability == .notResponding else { return }
+        let path = rootPath
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            let availability = await VolumeProbe.shared.availability(ofPath: path)
+            guard !Task.isCancelled else { return }
+            if availability != .notResponding {
+                Task { await scan(path) }
+                return
+            }
+        }
+    }
+
+    /// `isVolumeKey` reads the volume, so it goes through `VolumeProbe`:
+    /// read inline on the main actor, as before, it could block there on a
+    /// volume that has stopped answering.
+    private func refreshIsVolumeRoot() async {
+        let path = rootPath
+        let isVolume = await VolumeProbe.shared.run(
+            "is-volume:" + path, timeout: VolumeProbe.timeout
+        ) {
+            (try? URL(fileURLWithPath: path).resourceValues(forKeys: [.isVolumeKey]))?.isVolume ?? false
+        }
+        if let isVolume { isVolumeRoot = isVolume }
     }
 
     // MARK: - Window title
@@ -970,7 +1044,26 @@ struct DiskAnalysisView: View {
 
     @ViewBuilder
     private var emptyStateView: some View {
-        if analyzer.needsFullDiskAccess {
+        if let unavailability = analyzer.unavailability {
+            ContentUnavailableView {
+                if unavailability == .notResponding {
+                    Label("Location Not Responding", systemImage: "externaldrive.badge.exclamationmark")
+                } else {
+                    Label("Location Not Available", systemImage: "externaldrive.badge.xmark")
+                }
+            } description: {
+                if unavailability == .notResponding {
+                    Text("\(rootName) isn't responding. If it's a network volume, make sure the server or device is on and connected, then try again. You can also choose another location in the sidebar.")
+                } else {
+                    Text("OpenDisk can't open \(rootName). It may have been disconnected or ejected. Reconnect it and try again, or choose another location in the sidebar.")
+                }
+            } actions: {
+                Button("Try Again") {
+                    Task { await scan(rootPath) }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        } else if analyzer.needsFullDiskAccess {
             ContentUnavailableView {
                 Label("Full Disk Access Required", systemImage: "exclamationmark.shield")
             } description: {
@@ -994,7 +1087,7 @@ struct DiskAnalysisView: View {
                 Text("macOS denied access to this location. Check its permissions — or remove and re-grant it — then rescan.")
             } actions: {
                 Button("Rescan") {
-                    Task { await analyzer.scanDirectory(rootPath) }
+                    Task { await scan(rootPath) }
                 }
                 .buttonStyle(.borderedProminent)
             }
@@ -1135,7 +1228,7 @@ struct DiskAnalysisView: View {
         // Synthetic paths ("::"-prefixed) resolve in the analyzer or not
         // at all — they must never fall through to a filesystem scan.
         guard !analyzer.isScanning, !path.hasPrefix("::") else { return false }
-        Task { await analyzer.scanDirectory(path) }
+        Task { await scan(path) }
         return true
     }
 }
@@ -1175,5 +1268,17 @@ private struct WindowNumberReader: NSViewRepresentable {
         EmptyView()
     } detail: {
         DiskAnalysisView(rootPath: "/", totalUsedSpace: 500_000_000_000)
+    }
+}
+
+private extension KeyCombo {
+    var systemShortcut: KeyboardShortcut? {
+        guard let key = systemKey else { return nil }
+        var flags: EventModifiers = []
+        if modifiers.contains(.command) { flags.insert(.command) }
+        if modifiers.contains(.shift) { flags.insert(.shift) }
+        if modifiers.contains(.option) { flags.insert(.option) }
+        if modifiers.contains(.control) { flags.insert(.control) }
+        return KeyboardShortcut(KeyEquivalent(key), modifiers: flags)
     }
 }

@@ -53,4 +53,13 @@ protocol DiskScanning: Sendable {
         path: String,
         onEvent: @escaping @Sendable (ScanEvent) -> Void
     ) async -> ScanResult
+
+    /// Whether `path` answers within `VolumeProbe.timeout`. Asked before a
+    /// scan, so a network volume that has stopped answering is reported as
+    /// such instead of hanging the scan in the kernel.
+    func availability(of path: String) async -> VolumeAvailability
+}
+
+extension DiskScanning {
+    func availability(of path: String) async -> VolumeAvailability { .available }
 }

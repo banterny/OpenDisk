@@ -102,7 +102,10 @@ struct KeyCombo: Codable, Equatable, Hashable, Sendable {
 
     init?(event: NSEvent) {
         guard event.type == .keyDown else { return nil }
-        let typed = event.charactersIgnoringModifiers?.uppercased()
+        let raw = event.charactersIgnoringModifiers?.uppercased()
+        let typed = raw.flatMap { Self.isLayoutIndependent($0) ? $0 : nil }
+            ?? Self.typedKeys(for: event).first
+            ?? raw
         let label = Self.specialLabel(forKeyCode: event.keyCode)
             ?? (typed?.isEmpty == false ? typed : Self.label(forKeyCode: event.keyCode))
         guard let label, !label.isEmpty else { return nil }
@@ -121,14 +124,68 @@ struct KeyCombo: Codable, Equatable, Hashable, Sendable {
     }
 
     func matches(_ event: NSEvent, ignoringShift: Bool = false) -> Bool {
-        guard event.keyCode == keyCode else { return false }
-        var eventModifiers = event.modifierFlags.intersection(Self.relevantModifiers)
+        matches(
+            keyCode: event.keyCode,
+            modifiers: event.modifierFlags,
+            typedKeys: Self.typedKeys(for: event),
+            ignoringShift: ignoringShift
+        )
+    }
+
+    func matches(
+        keyCode eventKeyCode: UInt16,
+        modifiers eventFlags: NSEvent.ModifierFlags,
+        typedKeys: [String],
+        ignoringShift: Bool = false
+    ) -> Bool {
+        var eventModifiers = eventFlags.intersection(Self.relevantModifiers)
         var expected = modifiers
         if ignoringShift {
             eventModifiers.remove(.shift)
             expected.remove(.shift)
         }
-        return eventModifiers == expected
+        guard eventModifiers == expected else { return false }
+        // A printable ASCII label matches the character the active layout
+        // types, not the physical key: matching key codes made ⌘Q on
+        // AZERTY fire whatever sat on the US "Q" position. Special keys,
+        // and labels recorded on non-Latin layouts, still match by key
+        // code, because their characters change with the layout.
+        let matchesByCharacter = Self.specialLabel(forKeyCode: keyCode) == nil
+            && Self.specialLabel(forKeyCode: eventKeyCode) == nil
+            && Self.isLayoutIndependent(keyLabel)
+            && !typedKeys.isEmpty
+        return matchesByCharacter ? typedKeys.contains(keyLabel) : eventKeyCode == keyCode
+    }
+
+    static let windowShortcuts: [Character: NSEvent.ModifierFlags] = [
+        "r": [.command],
+        "z": [.command],
+        "i": [.command, .option],
+    ]
+
+    var systemKey: Character? {
+        guard modifiers.contains(.command),
+              Self.specialLabel(forKeyCode: keyCode) == nil,
+              keyLabel.count == 1,
+              let character = keyLabel.lowercased().first,
+              character.isASCII, character.isLetter || character.isNumber,
+              Self.windowShortcuts[character] != modifiers else { return nil }
+        return character
+    }
+
+    static func typedKeys(for event: NSEvent) -> [String] {
+        guard event.type == .keyDown else { return [] }
+        let base = event.characters(byApplyingModifiers: event.modifierFlags.intersection(.command))
+        var keys: [String] = []
+        for candidate in [base, event.charactersIgnoringModifiers] {
+            guard let key = candidate?.uppercased(), isLayoutIndependent(key), !keys.contains(key) else { continue }
+            keys.append(key)
+        }
+        return keys
+    }
+
+    static func isLayoutIndependent(_ key: String) -> Bool {
+        !key.isEmpty && key.unicodeScalars.allSatisfy { $0.isASCII && $0.value > 32 && $0.value < 127 }
     }
 
     static func label(forKeyCode code: UInt16) -> String? {
@@ -254,9 +311,10 @@ final class KeyBindingStore {
         persist()
     }
 
-    func match(_ event: NSEvent) -> Match? {
+    func match(_ event: NSEvent, includingSystemHandled: Bool = true) -> Match? {
         for action in KeyAction.allCases {
             if let combo = combo(for: action), combo.matches(event) {
+                if !includingSystemHandled, combo.systemKey != nil { continue }
                 return Match(action: action, extendsSelection: false)
             }
         }

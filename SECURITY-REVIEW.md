@@ -813,3 +813,131 @@ a scan finishes; hiding the inspector and collecting with ⌘⌫; text size; the
 launch setting both ways; the sandboxed build's padlocks and grant panel from
 the sidebar; and the stale-cache display on a rescan after more than six
 hours.
+
+---
+
+## 🔄 Upstream ports (Dec 2026, fixes only)
+
+Upstream moved from `0d296b5` to `3f0aed4` (v1.4.3 → v1.6): 41 commits, 33
+not merges. This round ported the **bug fixes only**, on 17 December 2026.
+The new features were triaged for security, not read hunk by hunk as in the
+earlier rounds, so `MARKETING_VERSION` stays at 1.4.3 and the About box
+names the fixes taken from later releases.
+
+How far each part of the range was read:
+
+- **Read in full**: the six ported commits below; `RelatedFiles.swift`;
+  upstream's changes to `ProtectedPaths` and its tests, `Collector`,
+  `CollectedFile`, `FileTree` and `ScanCache`; `project.pbxproj`;
+  `SECURITY.md`.
+- **Read in part**: `DuplicateFinder` (tree walk and file reads),
+  `DiskAnalysisView`, `CollectorBar`, `ScanExclusions`, `TraversalScanner`,
+  `ScanEngine`, `ScanAccess`.
+- **Searched only** (for deletion, drag, network, `Process`, detached-task
+  and polling patterns): the 38-language translation catalogue,
+  `KeyBindings` beyond the two ported commits, the accessibility pass, the
+  file-list columns, the sidebar-folder sizes.
+
+Across the whole range there is no new network code, no `Process`, no new
+entitlement, and `FileDrag.swift` is unchanged. Upstream still ships Sparkle
+(updated to 2.11.0 in `a2bb15e`), still compares paths in `ProtectedPaths`
+without resolving them (`standardizingPath` only, so C2 is open there), and
+still lets a drag out of the app `.move` or `.generic` (invariant 6).
+
+Ported with `cherry-pick -n` and resolved by hand — never merged. Upstream's
+commit messages were not reused and no `project.pbxproj` hunk was taken.
+
+| Upstream | What | Adaptation |
+|---|---|---|
+| `8730598` | Directory reads never ask iCloud / File Provider to download a placeholder folder (scans hung on them); network shares stay listed when `access(2)` calls them unreadable; "Add Selected to Collector" adds the whole selection, dangling symlinks included | protected entries are no longer filtered out before `Collector.add`, so `appendOne` refuses them *with its message* rather than silently |
+| `67036dd` | Sidebar capacity bar drawn by hand instead of the native capacity `Gauge` (upstream PR #40, `fix/sidebar-capacity-gauge-hang`) | none |
+| `af0d8cb` | Letter shortcuts match the character the active layout types, not the physical key (⌘Q on AZERTY) | none |
+| `910df54` | ⌘-letter shortcuts become key equivalents macOS resolves; the key monitor skips them except in Quick Look | ignored while a sheet is up, as the monitor's keys are; checked against the fork's own menu shortcuts (below) |
+| `28bf69e` | `VolumeProbe`: calls that can block on a volume run on dedicated threads with a 5-second timeout; a volume that stops answering is shown as "Not responding" and its scan is refused with a "Location Not Responding" screen; saved sidebar folders are checked through the probe | upstream's own `Mutex` replaced by the standard library's; the fork's notification set kept (no 3-second polling, no observer of other apps' activation — see the redesign round); scan focus and scan exclusions left out |
+| `14f710e` | No timeout on local disk file systems, where a permission prompt must be waited out; App Store bookmark resolution off the main actor; automatic rescan once a non-responding location answers | every scan in `DiskAnalysisView` routes through `scan(_:)`; the fork's `refresh` (`rescanFromTop`, from `c59457a`) kept |
+
+Not ported:
+
+- `dde50c2`, `b3f718b` — find an app's leftover files when it is collected.
+  **Not portable as written.** Candidate paths are built from strings in
+  the collected app's own `Info.plist`. `CFBundleName` and app-group names
+  are checked for `/`, but `CFBundleIdentifier` is not, so an identifier
+  of `../../Documents` makes `~/Library/Caches/../../Documents` a "Caches"
+  candidate, which the filesystem resolves to `~/Documents` — not a
+  protected path, so the fork's canonicalising guard lets it through. The
+  user still has to click "Add related files" and confirm, and Trash is
+  the default, but the label would be false. Also, any `CFBundleName` of
+  three or more characters claims `~/Library/Application Support/<name>`,
+  which a vendor's other apps may share. A port needs identifiers
+  validated as reverse-DNS, and every candidate canonicalised and required
+  to stay inside the folder it was built under. Its discovery and sizing
+  also run blocking reads in `Task.detached` / task groups (need
+  `offload`).
+- `e29b072`, `b995393` — duplicate finder. Reviewed and clean on deletion:
+  its one action, "Keep This Copy, Collect the Others", goes through
+  `Collector.add`, and its tree walk uses the bounded `children(of:)`.
+  Deferred as a feature: it calls `path(of:)` as non-optional (invariant 8)
+  and hashes files inside `Task.detached` (needs `offload`).
+- `87e9eee`, `c05e894` — scan exclusions; `ce24f38` — scan the open folder
+  first, folders added from the list, folder sizes in the sidebar;
+  `e959216`, `4f9695b` — extra file-list columns (its metadata read is in
+  `Task.detached`); `9f05fac` — accessibility pass. Features; none touches
+  deletion.
+- `7ab21c1` — translation into 38 languages and an in-app language
+  setting. Edits two existing tests: `ProtectedPathsTests` (reason strings
+  become an enum) and `FormattersTests` (`"1 min 5 sec"` → `"1 min, 5 sec"`,
+  a value the user approved in October). Both need the user's approval.
+- `a2bb15e` — Sparkle 2.11.0 (C1).
+- Release commits, the README download badge, and the `SECURITY.md`
+  maintainer line.
+
+Security-relevant consequences of what *was* ported:
+
+- **The Collector accepts dangling symlinks.** `appendOne` now tests the
+  item itself (`attributesOfItem`), not what it points to (`fileExists`).
+  Removing a link never touches its target, and the `ProtectedPaths` check
+  and the re-check before each removal are unchanged. A live link that
+  resolves to a protected location is still refused, as before, because
+  the guard resolves symlinks.
+- **No new deletion path.** The one changed route into the Collector is the
+  row menu's multi-selection item, which still calls `Collector.add`.
+- **Hidden key-equivalent buttons perform the same actions as the key
+  monitor**, through the same `perform`. ⌘⌫ (add to Collector) is a
+  special key, so it stays with the monitor. The buttons are disabled
+  while searching (the window's only text field), and `performShortcut`
+  returns early while a sheet is up, as the monitor does (a fork
+  addition; upstream has no such check). A user binding an action to ⌘0 would
+  clash with Text Size — as it already did through the monitor.
+- **Threads, not processes.** `VolumeProbe` starts in-process `Thread`s;
+  invariant 1 is untouched. A call that never returns keeps its thread
+  blocked, but only one per key, so refreshing a dead volume cannot pile
+  up threads.
+- **One new timer, conditional.** While the open location is "not
+  responding", `rescanWhenResponding` re-asks it every 2 seconds and stops
+  once it answers or the view goes. No polling otherwise.
+- **An unanswering location clears the screen.** `showUnavailable` drops
+  the rows and chart, so nothing stale from it can be collected.
+- **App Store build.** `beginAccessWithoutBlocking` repeats its checks after
+  the wait, so a grant removed meanwhile is not opened and an access is
+  never begun twice. If the view goes away during the wait, the access
+  begun afterwards is not ended until the app quits; that is a folder the
+  user granted, and the same holds upstream.
+- **Network shares are listed even when `access(2)` reports them
+  unreadable.** Scanning one still reads only what the OS lets it read.
+
+Tests: 159 (127 before). New, all upstream's: `VolumeProbeTests` (18),
+`DeviceMonitorTests` (6), four `DiskAnalyzer` tests, two `KeyBindings`
+tests, one `Collector` test and one `TraversalScanner` test. No existing
+test was edited. Against the pre-port code the `Collector` test failed by
+assertion (the dangling link was dropped). The `KeyBindings`,
+`VolumeProbe`, `DeviceMonitor` and `DiskAnalyzer` tests were not run
+against it: they call APIs the old code does not have, so they would fail
+to compile — inferred from that, not observed. **The `TraversalScanner` test passes on the
+old code too**: it checks that the thread's materialisation policy is put
+back, not that a placeholder goes undownloaded, which needs a real File
+Provider placeholder the suite cannot create.
+
+Not verified by hand: a scan of an iCloud Drive or OneDrive folder with
+placeholders; a network share that stops answering (sidebar, scan refusal,
+automatic rescan); shortcuts on an AZERTY or Cyrillic layout; the
+hand-drawn capacity bar; the App Store build's grant flow after the change.

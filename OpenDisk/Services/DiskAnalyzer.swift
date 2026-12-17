@@ -45,6 +45,8 @@ final class DiskAnalyzer {
     /// True when a scan of "/" was refused because Full Disk Access is
     /// missing.
     private(set) var needsFullDiskAccess = false
+    private(set) var unavailability: VolumeAvailability?
+    private(set) var isCheckingAvailability = false
     private(set) var totalDiskScannedBytes: Int64 = 0
     private(set) var itemsScanned = 0
     /// What the running scan is doing; the status bar words the "no items
@@ -139,7 +141,22 @@ final class DiskAnalyzer {
         // probe paths resolve inside the app container).
         if !ScanAccess.isSandboxed && path == "/" && !FullDiskAccess.isGranted {
             needsFullDiskAccess = true
+            unavailability = nil
+            isCheckingAvailability = false
             rootItems = []
+            return
+        }
+
+        // Ask whether the location answers before scanning it: a scan of
+        // an unresponsive network volume would otherwise block in the
+        // kernel with no way to cancel it. (Ported from upstream 28bf69e.)
+        unavailability = nil
+        isCheckingAvailability = true
+        let availability = await scanner.availability(of: path)
+        guard self.generation == generation else { return }
+        isCheckingAvailability = false
+        guard availability.isAvailable else {
+            showUnavailable(path, availability)
             return
         }
 
@@ -245,6 +262,32 @@ final class DiskAnalyzer {
     func cancelCurrentScan() {
         scanTask?.cancel()
         scanTask = nil
+    }
+
+    /// Clears everything on screen for a location that did not answer, so
+    /// no stale rows from it (which could be collected) stay up.
+    private func showUnavailable(_ path: String, _ availability: VolumeAvailability) {
+        unavailability = availability
+        needsFullDiskAccess = false
+        isScanning = false
+        scanStartDate = nil
+        scanRootPath = path
+        currentPath = path
+        scanResult = nil
+        resultIsPartial = false
+        unreadableDirectories = 0
+        rootItems = []
+        setChartRoot(nil)
+        displayedTotalBytes = 0
+        displayVersion += 1
+        searchIndexBuildTask?.cancel()
+        searchIndexBuildTask = nil
+        searchTask?.cancel()
+        searchTask = nil
+        searchIndex = nil
+        searchResults = []
+        searchTotalMatches = 0
+        isSearchRunning = false
     }
 
     // MARK: - Navigation

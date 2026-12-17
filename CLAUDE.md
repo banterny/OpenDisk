@@ -8,7 +8,7 @@ written the way they are, and the reasoning is not obvious from the code alone.
 ## Commands
 
 ```bash
-# Tests (127). Run these before and after any change.
+# Tests (159). Run these before and after any change.
 xcodebuild test -scheme OpenDisk -destination 'platform=macOS' \
   CODE_SIGNING_ALLOWED=NO -only-testing:OpenDiskTests
 
@@ -125,7 +125,9 @@ Read the diff first — that is the whole point of the fork, since there is no
 updater to do it for you. Watch in particular for anything reintroducing
 Sparkle, `MoveToApplications`, `removeItem` as the deletion default, string
 comparison in `ProtectedPaths`, `.move` in the drag operation mask, or `async`
-on the scanner's blocking calls. Also for `Task.detached` around blocking
+on the scanner's blocking calls. Also for paths built from strings a scanned
+file supplies (upstream's app-leftover finder builds `~/Library/...` paths
+from an app's `CFBundleIdentifier` with no `..` check), for `Task.detached` around blocking
 file I/O (upstream reads the scan cache that way; the fork uses `offload`),
 polling timers (upstream re-reads the device list every 3 seconds), and
 anything that starts a scan at launch unasked (here it is an opt-in setting,
@@ -135,10 +137,21 @@ In practice a merge is not workable: upstream stripped its comments and the
 fork kept them, so nearly every hunk conflicts. What has worked is
 `git cherry-pick -n <commit>` one commit at a time, restoring
 `OpenDisk.xcodeproj` and `OpenDisk-Info.plist` from `HEAD` after each, then
-reading every hunk. Last reviewed upstream commit: `0d296b5` (v1.4.3 plus a
-README tweak). Everything up to there that the fork wants is ported,
+reading every hunk. Last fully reviewed upstream commit: `0d296b5` (v1.4.3
+plus a README tweak). Everything up to there that the fork wants is ported,
 including the v1.4 window redesign; the "Upstream ports" sections of
-`SECURITY-REVIEW.md` list what was left out and why.
+`SECURITY-REVIEW.md` list what was left out and why. From there to
+`3f0aed4` (v1.6) only the bug fixes are ported; the features were triaged,
+not read in full, and "Upstream ports (Dec 2026, fixes only)" says which
+files were read how far. A future feature port starts there.
+
+Syncing is not a schedule. With no updater the fork does not go stale or
+less safe on its own; sync when an upstream fix matters (a hang, a broken
+shortcut) or after a major macOS update.
+
+Port in upstream's commit order even when grouping by topic: a later fix
+can sit on lines an earlier one adds, and picking it first means resolving
+the same lines twice.
 
 For a large upstream series, porting from the end state worked better than
 replaying commits: the redesign's commits add files and functions that later

@@ -106,6 +106,15 @@ final class ScanEngine: DiskScanning {
     private static let dataVolumeMountPoint = "/System/Volumes/Data"
     private static let systemVolumesDirectory = "/System/Volumes"
 
+    /// No timeout on a local disk file system: there the call can be held
+    /// up by a macOS permission prompt (removable volumes, protected
+    /// folders), which must be waited out, not reported as "not
+    /// responding". (Ported from upstream 14f710e.)
+    func availability(of path: String) async -> VolumeAvailability {
+        let timeout = VolumeAttributes.isOnDiskFileSystemWithoutWaiting(path) ? nil : VolumeProbe.timeout
+        return await VolumeProbe.shared.availability(ofPath: path, timeout: timeout)
+    }
+
     func scan(
         path: String,
         onEvent: @escaping @Sendable (ScanEvent) -> Void

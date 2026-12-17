@@ -97,9 +97,11 @@ private struct LocationRow: View {
     let location: DeviceInfo
     let needsAccess: Bool
 
+    @State private var resolvedIcon: NSImage?
+
     var body: some View {
         HStack(alignment: .top, spacing: 7) {
-            Image(nsImage: FileIcon.icon(for: location.path))
+            Image(nsImage: icon)
                 .resizable()
                 .interpolation(.high)
                 .frame(width: 18, height: 18)
@@ -119,13 +121,28 @@ private struct LocationRow: View {
                 }
 
                 // Folders carry no capacity (see `ContentView.folder`).
-                if location.totalBytes > 0 {
-                    Gauge(value: Double(location.usedBytes), in: 0...Double(location.totalBytes)) {
-                        EmptyView()
+                if !location.isResponding {
+                    Text("Not responding")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                } else if location.totalBytes > 0 {
+                    // Drawn by hand rather than with `Gauge`: upstream's
+                    // fix for the sidebar hanging in the native capacity
+                    // control (its pull request #40,
+                    // `fix/sidebar-capacity-gauge-hang`). The figure is in
+                    // the text below, so the bar is hidden from VoiceOver.
+                    GeometryReader { geometry in
+                        let fractionUsed = min(max(Double(location.usedBytes) / Double(location.totalBytes), 0), 1)
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(.quaternary)
+                            Capsule()
+                                .fill(.secondary)
+                                .frame(width: geometry.size.width * fractionUsed)
+                        }
                     }
-                    .gaugeStyle(.accessoryLinearCapacity)
-                    .controlSize(.mini)
-                    .tint(.secondary)
+                    .frame(height: 4)
+                    .accessibilityHidden(true)
 
                     Text("\(ByteFormatter.formatCapacity(location.availableBytes)) available of \(location.formattedTotalStorage)")
                         .font(.caption2)
@@ -135,8 +152,38 @@ private struct LocationRow: View {
                 }
             }
         }
-        .padding(.vertical, location.totalBytes > 0 ? 3 : 0)
+        .padding(.vertical, location.totalBytes > 0 || !location.isResponding ? 3 : 0)
         .help(location.path)
         .accessibilityElement(children: .combine)
+        .task(id: IconRequest(path: location.path, isResponding: location.isResponding)) {
+            await loadIcon()
+        }
     }
+
+    /// Looking up a volume's real icon reads the volume, so it is fetched
+    /// through `VolumeProbe` with a timeout, never while drawing; until it
+    /// arrives (or forever, for a volume not answering) the row shows a
+    /// generic volume or folder icon.
+    private var icon: NSImage {
+        resolvedIcon
+            ?? FileIcon.cached(for: location.path)
+            ?? (location.totalBytes > 0 || !location.isResponding ? FileIcon.volume : FileIcon.folder)
+    }
+
+    private func loadIcon() async {
+        let path = location.path
+        guard location.isResponding, FileIcon.cached(for: path) == nil else { return }
+        let loaded = await VolumeProbe.shared.run(
+            "icon:" + path, timeout: VolumeProbe.timeout
+        ) { () -> Bool in
+            _ = FileIcon.icon(for: path)
+            return true
+        }
+        if loaded == true { resolvedIcon = FileIcon.cached(for: path) }
+    }
+}
+
+private struct IconRequest: Equatable {
+    let path: String
+    let isResponding: Bool
 }

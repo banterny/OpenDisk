@@ -72,7 +72,32 @@ final class BulkDirectoryReader {
     /// Known limitation (shared with the previous engine): an unresponsive
     /// network mount point can block `open` in the kernel indefinitely;
     /// there is no portable timeout for that.
+    ///
+    /// Cloud placeholders: a "dataless" folder (iCloud Drive, a File
+    /// Provider such as OneDrive) asks its provider to download its
+    /// contents when listed, and a scan could sit in that request
+    /// indefinitely. Materialisation is turned off for the
+    /// duration of the read, so such a folder lists what is on disk. The
+    /// policy is per thread and the threads are reused, so the previous
+    /// value is put back rather than left for whatever runs next.
     func read(directoryAt path: String, allowedDevices: Set<dev_t>) -> DirectoryReadResult {
+        let previousPolicy = getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD)
+        let changesPolicy = previousPolicy >= 0 && previousPolicy != IOPOL_MATERIALIZE_DATALESS_FILES_OFF
+        if changesPolicy {
+            setiopolicy_np(
+                IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD,
+                IOPOL_MATERIALIZE_DATALESS_FILES_OFF
+            )
+        }
+        defer {
+            if changesPolicy {
+                setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, previousPolicy)
+            }
+        }
+        return readWithoutMaterializing(directoryAt: path, allowedDevices: allowedDevices)
+    }
+
+    private func readWithoutMaterializing(directoryAt path: String, allowedDevices: Set<dev_t>) -> DirectoryReadResult {
         let fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         guard fd >= 0 else { return .unreadable }
         defer { close(fd) }

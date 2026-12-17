@@ -70,8 +70,11 @@ final class Collector {
     /// drops any of its now-redundant descendants (so the total never
     /// double-counts, and deletion can't fail on an already-removed child).
     private func appendOne(_ file: CollectedFile) {
+        // `attributesOfItem`, not `fileExists`: the latter follows
+        // symlinks, so a dangling link was silently dropped from a
+        // multi-selection. Removing a link never touches its target.
         guard !file.path.hasPrefix("::"),
-              FileManager.default.fileExists(atPath: file.path),
+              (try? FileManager.default.attributesOfItem(atPath: file.path)) != nil,
               !items.contains(where: { $0.path == file.path }) else { return }
         // Never let a macOS-critical location (system folder, home, volume
         // root, …) be collected for deletion.

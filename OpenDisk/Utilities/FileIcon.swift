@@ -16,6 +16,8 @@ enum FileIcon {
     /// Purgeable Space) that have no real on-disk path to look up.
     static let folder = NSWorkspace.shared.icon(for: .folder)
 
+    static let volume = NSWorkspace.shared.icon(for: .volume)
+
     /// Display size (points) every cached icon is pre-rasterized to.
     /// Rows then blit a tiny bitmap instead of downscaling a multi-rep
     /// 512px IconServices image on the main thread per row per frame.

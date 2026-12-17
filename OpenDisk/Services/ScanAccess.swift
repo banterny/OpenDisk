@@ -158,15 +158,51 @@ final class ScanAccess {
         if accessing[root] != nil { return true }
         guard let data = bookmarks[root] else { return false }
 
-        var stale = false
-        guard let url = try? URL(
-            resolvingBookmarkData: data, options: .withSecurityScope,
-            relativeTo: nil, bookmarkDataIsStale: &stale
-        ), url.startAccessingSecurityScopedResource() else { return false }
+        let resolved = Self.resolve(data)
+        guard let url = resolved.url, url.startAccessingSecurityScopedResource() else { return false }
 
         accessing[root] = url
-        if stale { store(url) }   // refresh a bookmark macOS marked stale
+        if resolved.isStale { store(url) }   // refresh a bookmark macOS marked stale
         return true
+    }
+
+    /// `beginAccess`, with the bookmark resolved through `VolumeProbe`:
+    /// resolving one for a volume that has stopped answering blocks, and
+    /// this used to happen on the main actor. Both checks are repeated
+    /// after the wait, so a grant removed meanwhile is not opened and an
+    /// access begun meanwhile is not begun twice. (Ported from upstream
+    /// 14f710e.)
+    @discardableResult
+    func beginAccessWithoutBlocking(toPath path: String) async -> Bool {
+        guard Self.isSandboxed else { return true }
+        guard let root = grantRoot(containing: path) else { return false }
+        if accessing[root] != nil { return true }
+        guard let data = bookmarks[root] else { return false }
+
+        let resolved = await VolumeProbe.shared.run(
+            "bookmark:" + root, timeout: VolumeProbe.timeout
+        ) { Self.resolve(data) }
+        if accessing[root] != nil { return true }
+        guard bookmarks[root] != nil, let url = resolved?.url,
+              url.startAccessingSecurityScopedResource() else { return false }
+
+        accessing[root] = url
+        if resolved?.isStale == true { store(url) }
+        return true
+    }
+
+    private struct ResolvedBookmark: Sendable {
+        var url: URL?
+        var isStale = false
+    }
+
+    private nonisolated static func resolve(_ data: Data) -> ResolvedBookmark {
+        var stale = false
+        let url = try? URL(
+            resolvingBookmarkData: data, options: .withSecurityScope,
+            relativeTo: nil, bookmarkDataIsStale: &stale
+        )
+        return ResolvedBookmark(url: url, isStale: stale)
     }
 
     func endAccess(toPath path: String) {
